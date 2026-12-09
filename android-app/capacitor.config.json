@@ -1,0 +1,7 @@
+{
+  "appId": "io.github.deeividblendon.jdsenergy",
+  "appName": "JDS Energy",
+  "webDir": "www",
+  "backgroundColor": "#0E1D2C",
+  "android": { "adjustMarginsForEdgeToEdge": "auto" }
+}

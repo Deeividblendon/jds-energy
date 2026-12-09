@@ -66,6 +66,15 @@ function gravar(path, data) {
 /* Fora do Claude (GitHub Pages) os dados ficam no IndexedDB deste aparelho, criptografados com AES-GCM.
    A chave sai da senha (PBKDF2, 310 mil rodadas) e só existe na memória enquanto o app está aberto e destravado. */
 const LOCAL = "local" in document.documentElement.dataset;
+/* dentro do APK (Capacitor): arquivos e links externos passam pelos plugins nativos */
+const NATIVO = "nativo" in document.documentElement.dataset;
+const PLUG = () => window.Capacitor?.Plugins || {};
+if (NATIVO) document.addEventListener("click", e => {
+  const a = e.target.closest("a[href^='https://']");
+  if (!a) return;
+  e.preventDefault();
+  Promise.resolve(PLUG().AppLauncher?.openUrl({ url: a.href })).catch(() => aviso("Não foi possível abrir o link."));
+}, true);
 const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
 const TXT = new TextEncoder(), ITER = 310000;
 async function derivar(senha, sal, iter = ITER) {
@@ -362,7 +371,7 @@ function vOrc(id) {
   if (!o) return `<div class="cab"><h1>Orçamento</h1></div>${vazio(S.db && !S.ok.orcamentos ? "Carregando…" : "Este orçamento não existe mais.", '<a class="btn" href="#orcamentos">Ver orçamentos</a>')}`;
   const t = totais(o), rec = recebido(o.id), rs = S.recibos.filter(r => r.orcId === id);
   return `<div class="cab"><div><h1>${esc(o.cliente.nome || "Sem cliente")}</h1><p>Orçamento ${esc(o.numero)} ${chipSt(o)}</p></div><button class="btn" data-a="editar" data-id="${esc(id)}">Editar</button></div>
-  <section class="bloco"><h2>Enviar ao cliente</h2><div class="acoes"><button class="btn pri" data-a="pdf-orc" data-id="${esc(id)}">Baixar PDF</button>${podeEnviar ? `<button class="btn pri" data-a="pdf-orc" data-env data-id="${esc(id)}">Compartilhar PDF</button>` : ""}<a class="btn" target="_blank" rel="noopener" href="https://wa.me/${zap(o.cliente.tel)}?text=${encodeURIComponent(textoOrc(o))}">Abrir no WhatsApp</a><button class="btn" data-a="copiar" data-id="${esc(id)}">Copiar texto</button></div></section>
+  <section class="bloco"><h2>Enviar ao cliente</h2><div class="acoes"><button class="btn pri" data-a="pdf-orc" data-id="${esc(id)}">${NATIVO ? "Salvar ou enviar PDF" : "Baixar PDF"}</button>${podeEnviar ? `<button class="btn pri" data-a="pdf-orc" data-env data-id="${esc(id)}">Compartilhar PDF</button>` : ""}<a class="btn" target="_blank" rel="noopener" href="https://wa.me/${zap(o.cliente.tel)}?text=${encodeURIComponent(textoOrc(o))}">Abrir no WhatsApp</a><button class="btn" data-a="copiar" data-id="${esc(id)}">Copiar texto</button></div></section>
   <section class="bloco"><h2>Situação</h2><div class="filtros">${Object.entries(STATUS).map(([k, v]) => `<button data-a="st" data-id="${esc(id)}" data-v="${k}" aria-pressed="${o.status === k}">${v[0]}</button>`).join("")}</div>
     <div class="kv"><div><span>Total</span><b>${brl(t.total)}</b></div><div><span>Recebido</span><b>${brl(rec)}</b></div><div><span>Falta receber</span><b>${brl(Math.max(0, t.total - rec))}</b></div></div>
     <div class="acoes"><button class="btn" data-a="rec-orc" data-id="${esc(id)}">Registrar pagamento e recibo</button><button class="btn" data-a="ag-orc" data-id="${esc(id)}">Agendar serviço</button></div>
@@ -499,7 +508,7 @@ function dlgRecibo(r) {
     if (v <= 0) { aviso("Informe o valor do recibo."); return; }
     await gravar("recibos/" + (r.id || novoId()), { ...limpo(r), numero: Math.round(num(f.numero)), data: f.data, valor: v, cliente: f.cliente.trim(), end: f.end, desc: f.desc, ini: f.ini, fim: f.fim, forma: f.forma });
     fechar(); aviso("Recibo salvo");
-  }, "Salvar", novo ? "" : `<button type="button" class="btn" data-a="pdf-rec" data-id="${esc(r.id)}">Baixar PDF</button>${podeEnviar ? `<button type="button" class="btn" data-a="pdf-rec" data-env data-id="${esc(r.id)}">Compartilhar PDF</button>` : ""}<button type="button" class="btn per" data-a="del" data-c="recibos" data-id="${esc(r.id)}">Excluir</button>`);
+  }, "Salvar", novo ? "" : `<button type="button" class="btn" data-a="pdf-rec" data-id="${esc(r.id)}">${NATIVO ? "Salvar ou enviar PDF" : "Baixar PDF"}</button>${podeEnviar ? `<button type="button" class="btn" data-a="pdf-rec" data-env data-id="${esc(r.id)}">Compartilhar PDF</button>` : ""}<button type="button" class="btn per" data-a="del" data-c="recibos" data-id="${esc(r.id)}">Excluir</button>`);
 }
 const gravarPrecos = p => { S.precos = p; return gravar("config/precos", p); };
 function dlgPreco(s) {
@@ -534,7 +543,17 @@ function campoPDF(p, y, rot, v) {
   p.setFont("helvetica", "normal"); const l = p.splitTextToSize(pdfTxt(v), 182 - w); p.text(l, 14 + w, y); return y + l.length * 5 + .6;
 }
 const quebra = (p, y, n = 30) => { if (y + n > 285) { p.addPage(); return 20; } return y; };
+const base64 = b => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1]); r.onerror = () => no(r.error); r.readAsDataURL(b); });
 async function baixar(nome, data) {
+  const blob = () => data instanceof Blob ? data : new Blob([data], { type: "application/json" });
+  if (NATIVO) {
+    const { Filesystem, Share } = PLUG();
+    try {
+      const { uri } = await Filesystem.writeFile({ path: nome, data: await base64(blob()), directory: "CACHE" });
+      await Share.share({ title: nome, dialogTitle: "Salvar ou enviar", url: uri });
+      return true;
+    } catch (e) { if (!/cancel/i.test(e?.message || "")) aviso("Não foi possível preparar o arquivo. Tente de novo."); return; }
+  }
   if (LOCAL) {
     const u = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type: "application/json" })), a = document.createElement("a");
     a.href = u; a.download = nome; document.body.append(a); a.click(); a.remove();
@@ -585,7 +604,7 @@ function montarRec(r) {
   p.setDrawColor(82, 99, 115); p.setLineWidth(.3); p.line(14, y, 94, y); p.line(116, y, 196, y); p.setFontSize(9); p.text("Assinatura do prestador", 54, y + 5, { align: "center" }); p.text("Assinatura do contratante", 156, y + 5, { align: "center" });
   return p;
 }
-const podeEnviar = (() => { try { return LOCAL && !!navigator.canShare?.({ files: [new File(["x"], "x.pdf", { type: "application/pdf" })] }); } catch { return false; } })();
+const podeEnviar = (() => { try { return LOCAL && !NATIVO && !!navigator.canShare?.({ files: [new File(["x"], "x.pdf", { type: "application/pdf" })] }); } catch { return false; } })();
 async function enviarPDF(b, nome) {
   try { await navigator.share({ files: [new File([b], nome, { type: "application/pdf" })] }); }
   catch (e) { if (e.name !== "AbortError") aviso("Não foi possível compartilhar. Use Baixar PDF."); }
@@ -651,7 +670,7 @@ let PEDIDO = null;
 const APP_ABERTO = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
 const IOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 /* o Chrome só oferece o botão depois de um tempo de uso; até lá, vale o caminho pelo menu */
-const hInstalar = () => !LOCAL || APP_ABERTO ? "" : PEDIDO ? '<button type="button" class="btn" data-a="instalar">Instalar como app</button>'
+const hInstalar = () => !LOCAL || NATIVO || APP_ABERTO ? "" : PEDIDO ? '<button type="button" class="btn" data-a="instalar">Instalar como app</button>'
   : `<div class="aviso"><b>Usar como app</b><br>${IOS ? "No Safari, toque em Compartilhar e depois em Adicionar à Tela de Início." : "No Chrome, toque no menu ⋮ e depois em Adicionar à tela inicial, escolhendo Instalar. Se aparecer Abrir app, ele já está instalado: procure o ícone JDS Energy."}</div>`;
 const refInst = () => { const d = $("#inst"); if (d) d.innerHTML = hInstalar(); };
 addEventListener("beforeinstallprompt", e => { e.preventDefault(); PEDIDO = e; refInst(); });
@@ -732,7 +751,7 @@ document.addEventListener("change", e => {
   i.onerror = () => aviso("Não foi possível ler a imagem. Use PNG ou JPG.");
   i.src = u;
 });
-if (LOCAL && "serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+if (LOCAL && !NATIVO && "serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 addEventListener("hashchange", () => { fechar(); render(); });
 render();
 iniciar();
