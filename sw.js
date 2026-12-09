@@ -6,7 +6,7 @@ self.addEventListener("fetch", e => {
   const r = e.request, u = new URL(r.url);
   if (r.method !== "GET" || !u.protocol.startsWith("http")) return;
   const salvo = () => caches.match(r, { ignoreSearch: u.origin === location.origin, ignoreVary: true });
-  const rede = () => fetch(r).then(x => { if (x.ok || x.type === "opaque") { const y = x.clone(); e.waitUntil(caches.open(V).then(c => c.put(r, y))); } return x; });
+  const rede = () => fetch(r, u.origin === location.origin ? { cache: "no-cache" } : {}).then(x => { if (x.ok || x.type === "opaque") { const y = x.clone(); e.waitUntil(caches.open(V).then(c => c.put(r, y))); } return x; });
   // arquivos do app: rede primeiro, para receber atualizações; fontes e biblioteca: cópia salva primeiro
   e.respondWith(u.origin === location.origin ? rede().catch(() => salvo().then(x => x || (r.mode === "navigate" ? caches.match("./") : Response.error()))) : salvo().then(x => x || rede()));
 });
