@@ -650,7 +650,9 @@ const A = {
 let PEDIDO = null;
 const APP_ABERTO = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
 const IOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-const hInstalar = () => !LOCAL || APP_ABERTO ? "" : PEDIDO ? '<button type="button" class="btn" data-a="instalar">Instalar como app</button>' : IOS ? '<p class="mut">Para usar como app: no Safari, toque em Compartilhar e depois em Adicionar à Tela de Início.</p>' : "";
+/* o Chrome só oferece o botão depois de um tempo de uso; até lá, vale o caminho pelo menu */
+const hInstalar = () => !LOCAL || APP_ABERTO ? "" : PEDIDO ? '<button type="button" class="btn" data-a="instalar">Instalar como app</button>'
+  : `<div class="aviso"><b>Usar como app</b><br>${IOS ? "No Safari, toque em Compartilhar e depois em Adicionar à Tela de Início." : "No Chrome, toque no menu ⋮ e depois em Adicionar à tela inicial, escolhendo Instalar. Se aparecer Abrir app, ele já está instalado: procure o ícone JDS Energy."}</div>`;
 const refInst = () => { const d = $("#inst"); if (d) d.innerHTML = hInstalar(); };
 addEventListener("beforeinstallprompt", e => { e.preventDefault(); PEDIDO = e; refInst(); });
 addEventListener("appinstalled", () => { PEDIDO = null; refInst(); aviso("App instalado"); });
