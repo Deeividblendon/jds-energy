@@ -1,4 +1,4 @@
-const V = "jds-89e0830a64";
+const V = "jds-a371bd81ab";
 const APP = ["./", "app.js", "dados.js", "logo.png", "icon-192.png", "icon-512.png", "manifest.webmanifest", "https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"];
 self.addEventListener("install", e => e.waitUntil(caches.open(V).then(c => c.addAll(APP.map(u => new Request(u, { cache: "reload" })))).then(() => skipWaiting())));
 self.addEventListener("activate", e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x.startsWith("jds-") && x !== V).map(x => caches.delete(x)))).then(() => clients.claim())));

@@ -117,6 +117,10 @@ dialog::backdrop{background:rgba(6,14,22,.6)}
 dialog form{display:grid;gap:14px;padding:18px;grid-template-columns:minmax(0,1fr)}
 dialog .cb{display:flex;justify-content:space-between;align-items:center;gap:10px}
 dialog .lista{max-height:52vh;overflow-y:auto}
+/* tela de senha */
+body.travado{padding-left:0}.travado .top,.travado .nav{display:none}
+.trava{max-width:420px;width:100%;justify-self:center;margin-top:5vh}.tlogo{height:88px;justify-self:center;border-radius:8px;background:var(--navy)}
+#inst:empty{display:none}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(88px + env(safe-area-inset-bottom,0px));background:var(--fg);color:var(--bg);padding:11px 18px;border-radius:99px;font-weight:600;z-index:30;max-width:calc(100vw - 32px);text-align:center}
 </style>
 </head>

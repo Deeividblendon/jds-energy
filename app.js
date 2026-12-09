@@ -63,40 +63,100 @@ function gravar(path, data) {
     throw e;
   });
 }
-/* fora do Claude (GitHub Pages), os dados ficam no IndexedDB deste aparelho, com a mesma interface do banco do Claude */
+/* Fora do Claude (GitHub Pages) os dados ficam no IndexedDB deste aparelho, criptografados com AES-GCM.
+   A chave sai da senha (PBKDF2, 310 mil rodadas) e só existe na memória enquanto o app está aberto e destravado. */
 const LOCAL = "local" in document.documentElement.dataset;
-async function bancoLocal() {
-  const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
-  const ab = indexedDB.open("jds-energy", 1);
-  ab.onupgradeneeded = () => ab.result.createObjectStore("docs");
-  const idb = await req(ab), st = {}, subs = [];
-  idb.onversionchange = () => idb.close();
+const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+const TXT = new TextEncoder(), ITER = 310000;
+async function derivar(senha, sal, iter = ITER) {
+  const base = await crypto.subtle.importKey("raw", TXT.encode(senha.normalize("NFC")), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", salt: sal, iterations: iter, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+const cifrar = async (k, v) => { const iv = crypto.getRandomValues(new Uint8Array(12)); return { iv, ct: new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, k, TXT.encode(JSON.stringify(v)))) }; };
+const decifrar = async (k, e) => JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: e.iv }, k, e.ct)));
+const cifrado = v => v && v.iv instanceof Uint8Array && v.ct instanceof Uint8Array;
+/* nunca há await dentro de uma transação aberta: a cifragem acontece antes */
+const transacao = (lojas, faz) => new Promise((ok, no) => {
+  const t = IDB.transaction(lojas, "readwrite"); faz(t);
+  t.oncomplete = () => ok(); t.onerror = t.onabort = () => no({ code: t.error?.name === "QuotaExceededError" ? "quota_exceeded" : "falhou" });
+});
+let IDB;
+async function abrirIDB() {
+  const ab = indexedDB.open("jds-energy", 2);
+  ab.onupgradeneeded = () => { for (const n of ["docs", "meta"]) if (!ab.result.objectStoreNames.contains(n)) ab.result.createObjectStore(n); };
+  IDB = await req(ab); IDB.onversionchange = () => IDB.close();
+}
+const cofre = () => req(IDB.transaction("meta").objectStore("meta").get("cofre"));
+const novoCofre = async senha => { const sal = crypto.getRandomValues(new Uint8Array(16)), k = await derivar(senha, sal); return { k, c: { sal, iter: ITER, teste: await cifrar(k, "jds") } }; };
+/* devolve a chave, ou null se a senha estiver errada; sem cofre, cria um com esta senha */
+async function destrancar(senha) {
+  const c = await cofre();
+  if (c) { const k = await derivar(senha, c.sal, c.iter); try { await decifrar(k, c.teste); return k; } catch { return null; } }
+  const n = await novoCofre(senha);
+  await transacao("meta", t => t.objectStore("meta").put(n.c, "cofre"));
+  return n.k;
+}
+async function bancoLocal(k) {
+  const st = {}, subs = [];
+  const gravarIDB = pares => transacao("docs", t => { const o = t.objectStore("docs"); for (const [p, e] of pares) e === undefined ? o.delete(p) : o.put(e, p); });
+  /* registros de antes da senha estão abertos: são lidos e gravados de novo, já cifrados */
   const ler = async () => {
-    const o = idb.transaction("docs").objectStore("docs"), [k, v] = await Promise.all([req(o.getAllKeys()), req(o.getAll())]);
+    const o = IDB.transaction("docs").objectStore("docs"), [ks, vs] = await Promise.all([req(o.getAllKeys()), req(o.getAll())]), novo = {}, abertos = [];
+    for (let i = 0; i < ks.length; i++) {
+      if (!cifrado(vs[i])) { novo[ks[i]] = vs[i]; abertos.push(ks[i]); continue; }
+      try { novo[ks[i]] = await decifrar(k, vs[i]); } catch { /* registro ilegível: fica de fora */ }
+    }
+    if (abertos.length) await gravarIDB(await Promise.all(abertos.map(async p => [p, await cifrar(k, novo[p])])));
     for (const p in st) delete st[p];
-    k.forEach((p, i) => st[p] = v[i]);
+    Object.assign(st, novo);
   };
   await ler();
   const canal = window.BroadcastChannel ? new BroadcastChannel("jds-energy") : null;
-  if (canal) canal.onmessage = async () => { await ler(); subs.forEach(f => f()); };
-  const por = (path, data) => new Promise((ok, no) => {
-    const t = idb.transaction("docs", "readwrite"), o = t.objectStore("docs");
-    data === undefined ? o.delete(path) : o.put(data, path);
-    t.oncomplete = () => { data === undefined ? delete st[path] : st[path] = data; subs.forEach(f => f()); canal?.postMessage(1); ok(); };
-    t.onerror = t.onabort = () => no({ code: t.error?.name === "QuotaExceededError" ? "quota_exceeded" : "falhou" });
-  });
+  if (canal) canal.onmessage = async e => { if (e.data === "senha") return location.reload(); await ler(); subs.forEach(f => f()); };
   const copia = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+  const por = async (path, data) => {
+    await gravarIDB([[path, data === undefined ? undefined : await cifrar(k, data)]]);
+    data === undefined ? delete st[path] : st[path] = data;
+    subs.forEach(f => f()); canal?.postMessage(1);
+  };
   const doc = p => ({ id: p.split("/").pop(), data: () => copia(st[p]), metadata: { fromCache: false } });
   const ouvir = (faz, f) => { const g = () => f(faz()); subs.push(g); setTimeout(g); };
   return {
     doc: p => ({ set: d => por(p, copia(d)), delete: () => por(p), onSnapshot: f => ouvir(() => doc(p), f) }),
-    collection: c => ({ onSnapshot: f => ouvir(() => ({ docs: Object.keys(st).filter(p => p.startsWith(c + "/")).map(doc), metadata: { fromCache: false } }), f) })
+    collection: c => ({ onSnapshot: f => ouvir(() => ({ docs: Object.keys(st).filter(p => p.startsWith(c + "/")).map(doc), metadata: { fromCache: false } }), f) }),
+    ler1: p => copia(st[p]),
+    /* recifra tudo com a senha nova numa só transação; as outras abas travam */
+    trocar: async nova => {
+      const n = await novoCofre(nova), pares = await Promise.all(Object.keys(st).map(async p => [p, await cifrar(n.k, st[p])]));
+      await transacao(["docs", "meta"], t => { const o = t.objectStore("docs"); o.clear(); for (const [p, e] of pares) o.put(e, p); t.objectStore("meta").put(n.c, "cofre"); });
+      k = n.k; canal?.postMessage("senha");
+    }
   };
 }
 async function iniciar() {
-  const db = LOCAL ? await bancoLocal().catch(() => null) : await window.claude.use("db").catch(() => null);
-  if (!db) { S.erro = LOCAL ? "Este navegador bloqueou o armazenamento. Saia da janela anônima ou use outro navegador. A tabela e os cálculos funcionam mesmo assim." : "Seus dados não abriram. Entre na sua conta do Claude e recarregue. A tabela e os cálculos funcionam mesmo assim."; render(); return; }
-  if (LOCAL) navigator.storage?.persist?.().catch(() => {});
+  if (!LOCAL) return conectar(await window.claude.use("db").catch(() => null));
+  S.draft = null;
+  try { await abrirIDB(); S.trava = (await cofre()) ? "entrar" : "criar"; }
+  catch { S.erro = "Este navegador bloqueou o armazenamento. Saia da janela anônima ou use outro navegador. A tabela e os cálculos funcionam mesmo assim."; }
+  render();
+}
+async function entrar(f) {
+  const msg = t => { const m = $("#tmsg"); m.textContent = t; m.hidden = !t; }, b = $("#ftrava .btn.pri"), senha = f.senha || "";
+  if (S.trava === "criar" && senha.length < 6) return msg("Use pelo menos 6 caracteres.");
+  if (S.trava === "criar" && senha !== f.senha2) return msg("As duas senhas não são iguais.");
+  msg(""); b.disabled = true; b.textContent = "Abrindo…";
+  try {
+    const k = await destrancar(senha);
+    if (!k) { msg("Senha errada."); b.disabled = false; b.textContent = "Entrar"; $("#f-senha").select(); return; }
+    const db = await bancoLocal(k), velho = ls.get("jds-rascunho");
+    if (velho) { await db.doc("_local/rascunho").set(velho); ls.set("jds-rascunho", null); }
+    S.local = db; S.draft = db.ler1("_local/rascunho") || null; S.trava = null;
+    navigator.storage?.persist?.().catch(() => {});
+    render(); conectar(db);
+  } catch { msg("Não foi possível abrir os dados. Recarregue a página."); b.disabled = false; b.textContent = "Tentar de novo"; }
+}
+async function conectar(db) {
+  if (!db) { S.erro = "Seus dados não abriram. Entre na sua conta do Claude e recarregue. A tabela e os cálculos funcionam mesmo assim."; render(); return; }
   S.db = db;
   const t = setTimeout(() => { S.erro = "Os dados estão demorando para chegar. O que aparece aqui pode estar desatualizado."; render(); }, 10000);
   const chegou = (k, snap) => {
@@ -116,7 +176,17 @@ function atualizar() {
   if (a && $("#main").contains(a) && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) return;
   render(true);
 }
-const salvarRascunho = () => ls.set("jds-rascunho", S.draft);
+let tR;
+const gravarRascunho = () => { clearTimeout(tR); return S.local ? S.local.doc("_local/rascunho")[S.draft ? "set" : "delete"](S.draft).catch(() => {}) : Promise.resolve(); };
+const salvarRascunho = () => { if (!LOCAL) return ls.set("jds-rascunho", S.draft); clearTimeout(tR); tR = setTimeout(gravarRascunho, 400); };
+/* trava sozinho depois de 5 minutos fora do app */
+let saiu = 0;
+document.addEventListener("visibilitychange", () => {
+  if (!S.local) return;
+  if (document.hidden) { saiu = Date.now(); gravarRascunho(); }
+  else if (saiu && Date.now() - saiu > 5 * 60000) location.reload();
+});
+addEventListener("pagehide", () => { gravarRascunho(); });
 
 /* ---------- preços ---------- */
 function servicos() {
@@ -170,6 +240,8 @@ const NAV = [["inicio", "Início", ""], ["orcamentos", "Orçamentos", ""], ["pre
 const rota = () => location.hash.slice(1) || "inicio";
 const ir = h => { if (rota() === h) render(); else location.hash = h; };
 function render(manter) {
+  document.body.classList.toggle("travado", !!S.trava);
+  if (S.trava) { $("#nav").innerHTML = ""; $("#main").innerHTML = (S.erro ? `<p class="aviso" role="alert">${esc(S.erro)}</p>` : "") + vTrava(); return; }
   const r = rota(), base = r === "novo" || r.startsWith("orc-") ? "orcamentos" : r, y = scrollY;
   const pai = ["clientes", "recibos", "calculos", "ajustes"].includes(base);
   $("#nav").innerHTML = NAV.map(([id, n, c]) => `<a href="#${id}" class="${c}" ${base === id || (id === "mais" && pai) ? 'aria-current="page"' : ""}>${ICO[id]}<span>${n}</span></a>`).join("");
@@ -327,8 +399,18 @@ function vRecibos() {
   const l = [...S.recibos].sort((a, b) => (b.numero || 0) - (a.numero || 0));
   return `<div class="cab"><h1>Recibos</h1><button class="btn pri" data-a="rec-novo">Novo recibo</button></div>` + (l.length ? `<div class="lista">${l.map(linRec).join("")}</div>` : vazio("Nenhum recibo emitido."));
 }
+function vTrava() {
+  const novo = S.trava === "criar";
+  return `<form id="ftrava" class="bloco trava"><img src="logo.png" alt="JDS Energy" class="tlogo"><h1>${novo ? "Crie sua senha" : "Entrar"}</h1>
+  <p class="mut">${novo ? "Ela tranca os orçamentos, clientes e recibos guardados neste aparelho. Use pelo menos 6 caracteres. Se esquecer a senha, só um arquivo de backup recupera os dados." : "Digite a senha deste aparelho."}</p>
+  <input name="usuario" value="JDS Energy" autocomplete="username" aria-hidden="true" tabindex="-1" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none">
+  ${campo("Senha", "senha", "", `type="password" required autocomplete="${novo ? "new-password" : "current-password"}" autofocus`)}${novo ? campo("Repita a senha", "senha2", "", 'type="password" required autocomplete="new-password"') : ""}
+  <p id="tmsg" class="aviso bad" role="alert" hidden></p>
+  <button class="btn pri">${novo ? "Criar senha e entrar" : "Entrar"}</button>
+  ${novo ? "" : '<button type="button" class="btn min per" data-a="esqueci">Esqueci a senha</button>'}<div id="inst">${hInstalar()}</div></form>`;
+}
 function vMais() {
-  return `<h1>Mais</h1><div class="lista">${[["clientes", "Clientes", "Contatos e histórico"], ["recibos", "Recibos", "Pagamentos recebidos"], ["calculos", "Cálculos", "Cabo, disjuntor e lei de Ohm"], ["ajustes", "Ajustes", "Empresa, Pix, assinatura e backup"]].map(([a, b, c]) => `<a class="lin" href="#${a}"><div><b>${b}</b><small>${c}</small></div><span aria-hidden="true">›</span></a>`).join("")}</div>`;
+  return `<h1>Mais</h1><div class="lista">${[["clientes", "Clientes", "Contatos e histórico"], ["recibos", "Recibos", "Pagamentos recebidos"], ["calculos", "Cálculos", "Cabo, disjuntor e lei de Ohm"], ["ajustes", "Ajustes", LOCAL ? "Empresa, Pix, assinatura, senha e backup" : "Empresa, Pix, assinatura e backup"]].map(([a, b, c]) => `<a class="lin" href="#${a}"><div><b>${b}</b><small>${c}</small></div><span aria-hidden="true">›</span></a>`).join("")}${LOCAL ? '<button class="lin" data-a="bloquear"><div><b>Bloquear agora</b><small>Pede a senha de novo</small></div></button>' : ""}</div><div id="inst">${hInstalar()}</div>`;
 }
 function vAjustes() {
   const c = S.config, off = S.db && S.ok.config ? "" : "disabled";
@@ -337,7 +419,8 @@ function vAjustes() {
   <h2>Padrões do orçamento</h2><div class="g2">${sel("Preço sugerido", "faixa", c.faixa || "med", [["min", "Mínimo da tabela"], ["med", "Médio da tabela"], ["max", "Máximo da tabela"]])}${campo("Validade (dias)", "validade", c.validade || 15, 'inputmode="numeric"')}${campo("Pagamento", "pagamento", c.pagamento ?? "50% na aprovação e 50% na conclusão")}${campo("Garantia", "garantia", c.garantia ?? "90 dias sobre a mão de obra")}${campo("Primeiro número de recibo", "reciboInicial", c.reciboInicial || 1, 'inputmode="numeric"')}</div>
   <div class="acoes"><button class="btn pri" ${off}>Salvar ajustes</button></div></form>
   <section class="bloco"><h2>Assinatura no recibo</h2>${c.assinatura ? `<div style="background:#fff;border-radius:8px;padding:10px;justify-self:start"><img src="${esc(c.assinatura)}" alt="Sua assinatura" style="max-height:80px;display:block"></div><div><button class="btn per" data-a="rm-ass">Remover assinatura</button></div>` : `<label class="campo"><span>Imagem PNG ou JPG</span><input type="file" id="f-ass" accept="image/png,image/jpeg" ${off}></label>`}</section>
-  <section class="bloco"><h2>Backup</h2><p class="mut">${LOCAL ? "Os dados ficam só neste aparelho e não passam para outro sozinhos. O backup guarda" : "Guarda"} clientes, orçamentos, agenda, recibos, preços e ajustes em um arquivo. Ele contém dados dos clientes: não publique.</p><div class="acoes"><button class="btn" data-a="backup">Baixar backup</button></div><label class="campo"><span>Restaurar de um arquivo de backup</span><input type="file" id="f-rest" accept=".json,application/json" ${off}></label></section>
+  ${LOCAL ? `<form class="bloco" id="fsenha"><h2>Senha deste aparelho</h2><p class="mut">O app trava sozinho depois de 5 minutos fora dele.</p><input name="usuario" value="JDS Energy" autocomplete="username" aria-hidden="true" tabindex="-1" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none"><div class="g3">${campo("Senha atual", "atual", "", 'type="password" required autocomplete="current-password"')}${campo("Senha nova", "nova", "", 'type="password" required minlength="6" autocomplete="new-password"')}${campo("Repita a nova", "nova2", "", 'type="password" required autocomplete="new-password"')}</div><div class="acoes"><button class="btn">Trocar senha</button><button type="button" class="btn" data-a="bloquear">Bloquear agora</button></div></form>` : ""}
+  <section class="bloco"><h2>Backup</h2><p class="mut">${LOCAL ? "Os dados ficam só neste aparelho e não passam para outro sozinhos. O backup guarda" : "Guarda"} clientes, orçamentos, agenda, recibos, preços e ajustes em um arquivo. ${LOCAL ? "O arquivo não tem senha e contém dados dos clientes: guarde em lugar seguro e não publique." : "Ele contém dados dos clientes: não publique."}</p><div class="acoes"><button class="btn" data-a="backup">Baixar backup</button></div><label class="campo"><span>Restaurar de um arquivo de backup</span><input type="file" id="f-rest" accept=".json,application/json" ${off}></label></section>
   <p class="mut">Base: tabela de preços médios de serviços elétricos 2026 (Engehall). Valores de mão de obra, sem material, para orientação. Ajuste à sua região.</p>`;
 }
 
@@ -563,6 +646,21 @@ const A = {
   "rm-ass": async () => { const c = { ...S.config }; delete c.assinatura; await gravar("config/empresa", c); aviso("Assinatura removida"); },
   backup: async () => { const okb = await baixar(`backup-jds-${hoje()}.json`, JSON.stringify({ data: hoje(), orcamentos: S.orcamentos, clientes: S.clientes, agenda: S.agenda, recibos: S.recibos, config: S.config, precos: S.precos }, null, 1)); if (okb) { S.backup = hoje(); ls.set("jds-backup", S.backup); if (rota() === "inicio") render(true); } }
 };
+/* instalar como app */
+let PEDIDO = null;
+const APP_ABERTO = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const IOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const hInstalar = () => !LOCAL || APP_ABERTO ? "" : PEDIDO ? '<button type="button" class="btn" data-a="instalar">Instalar como app</button>' : IOS ? '<p class="mut">Para usar como app: no Safari, toque em Compartilhar e depois em Adicionar à Tela de Início.</p>' : "";
+const refInst = () => { const d = $("#inst"); if (d) d.innerHTML = hInstalar(); };
+addEventListener("beforeinstallprompt", e => { e.preventDefault(); PEDIDO = e; refInst(); });
+addEventListener("appinstalled", () => { PEDIDO = null; refInst(); aviso("App instalado"); });
+Object.assign(A, {
+  instalar: async () => { const p = PEDIDO; if (!p) return; PEDIDO = null; p.prompt(); await p.userChoice.catch(() => {}); refInst(); },
+  bloquear: async () => { await gravarRascunho(); location.reload(); },
+  esqueci: () => confirmar("Apagar tudo deste aparelho?", "Sem a senha, os dados não abrem. Para criar uma senha nova, os orçamentos, clientes, agenda, recibos e ajustes guardados aqui serão apagados. Só um arquivo de backup traz de volta.", "Apagar tudo", async () => {
+    IDB?.close(); await req(indexedDB.deleteDatabase("jds-energy")).catch(() => {}); ls.set("jds-rascunho", null); ls.set("jds-backup", null); location.reload();
+  })
+});
 /* o arquivo pode ter sido editado: só entram registros com a forma esperada */
 async function restaurar(arq) {
   let b; try { b = JSON.parse(await arq.text()); } catch {}
@@ -605,6 +703,19 @@ document.addEventListener("input", e => {
   }
 });
 document.addEventListener("submit", async e => {
+  if (e.target.id === "ftrava") { e.preventDefault(); return entrar(Object.fromEntries(new FormData(e.target))); }
+  if (e.target.id === "fsenha") {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target)), b = $("#fsenha .btn");
+    if (f.nova.length < 6) return aviso("A senha nova precisa de pelo menos 6 caracteres.");
+    if (f.nova !== f.nova2) return aviso("As duas senhas novas não são iguais.");
+    b.disabled = true;
+    try {
+      if (!(await destrancar(f.atual))) return aviso("A senha atual está errada.");
+      await S.local.trocar(f.nova); e.target.reset(); aviso("Senha trocada");
+    } catch { aviso("Não foi possível trocar a senha. Nada mudou."); } finally { b.disabled = false; }
+    return;
+  }
   if (e.target.id !== "fcfg") return;
   e.preventDefault();
   const f = Object.fromEntries(new FormData(e.target));
